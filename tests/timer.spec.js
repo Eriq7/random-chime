@@ -77,14 +77,15 @@ const stateAt = (ctx, t) => ctx.states.reduce((s, x) => x.t <= t ? x.state : s, 
 const runningThrough = (ctx, from, to) => stateAt(ctx, from) === "running" && !ctx.states.some(x => x.t > from && x.t < to && x.state !== "running");
 
 // 到目前为止用户实际听到的声音:时刻已到、没在响之前被取消、从头到尾引擎都开着、那条输出也没被冻结弄坏;时刻换算成「距点开始那一声几秒」
-async function heardSounds(page){
+// (静音时点开始不出声:传 t0 = 点开始那一刻的音频时钟秒数,见 audioNow)
+async function heardSounds(page, t0){
   const rec = await page.evaluate(() => ({
     sounds: window.__sounds, visibility: window.__visibility, now: performance.now() / 1000,
     contexts: window.__contexts.map(c => ({ rate: c.sampleRate, states: c.states })),
     outputs: window.__outputs.map(o => ({ from: o.from, to: o.to ?? o.ctx.closedAt, level: o.node.offset.value })) }));
   const broken = [];                                                    // 冻结那一刻开着的输出 {rate, at}:从此坏掉
   freezeTimes(rec).forEach(f => rec.contexts.forEach(c => { if(stateAt(c, f) === "running") broken.push({ rate: c.rate, at: f }); }));
-  const t0 = rec.sounds[0].at;
+  if(t0 === undefined){ if(!rec.sounds.length) return []; t0 = rec.sounds[0].at; }
   return rec.sounds.filter(s => {
     const ctx = rec.contexts[s.ctx];
     return s.at <= rec.now && (s.stoppedAt === undefined || s.stoppedAt > s.at)
@@ -92,6 +93,9 @@ async function heardSounds(page){
         && !broken.some(b => b.rate === ctx.rate && b.at <= s.at);
   }).map(s => [s.kind, Math.round(s.at - t0)]);
 }
+
+// 此刻音频时钟的秒数(假引擎的时钟 = performance.now)
+const audioNow = page => page.evaluate(() => performance.now() / 1000);
 
 // 此刻有没有引擎开着(开着 = 系统音频输出开着;这时网页被冻结,那条输出就会坏)
 async function audioOutputOn(page){
@@ -419,4 +423,197 @@ test("万一输出开着时网页被冻过(关输出没生效),回来点开始�
     ["cash", 0], ["cash", 40], ["cash", 230],
     ["cash", 270], ["cash", 277],                     // 专注第 1:00 那组(暂停的不算)
   ]);
+});
+
+/* ---------------- 静音(首页开关):提示音一声都不出,计时、换阶段照常 ---------------- */
+// Eric 2026-12-22:有时环境不允许出声 → 全部静音(点开始、每组两响、专注结束钟声、休息结束点钞都不响)
+test("静音开着跑一轮:一声都不响,表照常走、照常进 Break 和下一轮;保活照开", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 1, maxInterval: 1, focusMin: 5, bigRestMin: 1, eyeSec: 7 });
+  await page.click("#muteBtn");
+  await expect(page.locator("#muteBtn")).toHaveAttribute("aria-pressed", "true");
+  await page.click("#playBtn");
+  await page.clock.runFor("05:30");
+  await expect(page.locator("#phase")).toHaveText("Break");
+  expect(await keepingAudioOn(page)).toBe(true);      // 保活照开:中途关掉静音时那条输出没坏
+  await page.clock.runFor("00:35");                   // 6:05 → 第 2 轮专注过了 5 秒
+  await expect(page.locator("#phase")).toHaveText("Focus");
+  await expect(page.locator("#time")).toHaveText("4:55");
+
+  expect(await page.evaluate(() => window.__sounds.length)).toBe(0);   // 一声都没排
+});
+
+test("静音计时中窗口藏 10 分钟,回来关掉静音,之后的提示音照样响", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 1, maxInterval: 1, focusMin: 30, eyeSec: 7 });
+  await page.click("#muteBtn");
+  const t0 = await audioNow(page);
+  await page.click("#playBtn");
+  await hideWindow(page);                             // 切走学习:没保活的话 Safari 会冻结网页、弄坏开着的输出
+  await page.clock.runFor("10:00");
+  await showWindow(page);
+  await page.click("#muteBtn");                       // 第 600 秒关掉静音
+  await expect(page.locator("#muteBtn")).toHaveAttribute("aria-pressed", "false");
+  await page.clock.runFor("02:00");
+
+  expect(await heardSounds(page, t0)).toEqual([["cash", 663], ["cash", 670]]);   // 第 600 秒之后的那组
+});
+
+test("静音开关会记住:刷新后还是静音", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 1, maxInterval: 1, focusMin: 30 });
+  await page.click("#muteBtn");
+  await page.reload();
+  await expect(page.locator("#muteBtn")).toHaveAttribute("aria-pressed", "true");
+  await page.click("#playBtn");
+  await page.clock.runFor("01:10");
+
+  expect(await page.evaluate(() => window.__sounds.length)).toBe(0);
+});
+
+/* ---------------- 迷雾(首页开关):不倒计时、看不到学了多久,提示音照常,点「结束」才显示学了多久,然后进大休息 ---------------- */
+// Eric 2026-12-22:精力好的时候 40 分钟的钟声会让人顺势停下;迷雾模式下想学多久学多久
+test("迷雾:看不到时间;过了专注时长也不响钟声、不进 Break,每组提示音一直照常", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 1, maxInterval: 1, focusMin: 5, eyeSec: 7 });
+  await page.click("#fogBtn");
+  await expect(page.locator("#fogBtn")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#time")).toHaveText("∞");
+  await page.click("#playBtn");
+  await page.clock.runFor("08:00");
+  await expect(page.locator("#phase")).toHaveText("Focus");
+  await expect(page.locator("#time")).toHaveText("∞");
+  await page.click("#playBtn");                       // 暂停也不露时间
+  await expect(page.locator("#time")).toHaveText("∞");
+
+  expect(await heardSounds(page)).toEqual([
+    ["cash", 0],
+    ["cash", 60], ["cash", 67], ["cash", 127], ["cash", 134], ["cash", 194], ["cash", 201],
+    ["cash", 261], ["cash", 268], ["cash", 328], ["cash", 335], ["cash", 395], ["cash", 402],
+    ["cash", 462], ["cash", 469],
+  ]);
+});
+
+test("迷雾学 2 个半小时(后台被拖住也一样),提示音一路续排、不断档", async ({ page }) => {
+  test.setTimeout(60_000);
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 40, eyeSec: 7 });
+  await page.click("#fogBtn");
+  await page.click("#playBtn");
+  for(let i = 0; i < 5; i++) await stallInBackground(page, "30:00");   // 9000 秒,每 30 分钟才醒一次
+
+  const expected = [["cash", 0]];
+  for(let k = 1, t = 600; t + 7 <= 9000; k++, t = 600 * k + 7 * (k - 1)) expected.push(["cash", t], ["cash", t + 7]);
+  expect(await heardSounds(page)).toEqual(expected);
+});
+
+test("迷雾点「结束」:显示这次学了多久、响钟声、进大休息,休息完点钞开始下一轮(还是迷雾)", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 1, eyeSec: 7 });
+  await page.click("#fogBtn");
+  await page.click("#playBtn");
+  await stallInBackground(page, "52:00");
+  await expect(page.locator("#resetBtn")).toHaveAttribute("aria-label", "结束");
+  await page.click("#resetBtn");                      // 第 3120 秒点结束
+
+  await expect(page.locator("#resultOverlay")).toHaveClass(/open/);
+  await expect(page.locator("#resultTime")).toHaveText("52 分钟");
+  await expect(page.locator("#phase")).toHaveText("Break");
+  await page.click("#closeResult");
+  await expect(page.locator("#resultOverlay")).not.toHaveClass(/open/);
+  await page.clock.runFor("01:01");
+  await expect(page.locator("#phase")).toHaveText("Focus");
+  await expect(page.locator("#time")).toHaveText("∞");
+
+  expect(await heardSounds(page)).toEqual([
+    ["cash", 0],
+    ["cash", 600], ["cash", 607], ["cash", 1207], ["cash", 1214], ["cash", 1814], ["cash", 1821],
+    ["cash", 2421], ["cash", 2428], ["cash", 3028], ["cash", 3035],
+    ["bell", 3120],                                   // 点结束:专注结束钟声
+    ["cash", 3180],                                   // 大休息 1 分钟结束:下一轮开始
+  ]);
+});
+
+test("迷雾暂停中切走过,回来点「结束」:照样响钟声、显示学了多久,大休息开始倒数", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 1 });
+  await page.click("#fogBtn");
+  await page.click("#playBtn");
+  await page.clock.runFor("02:00");
+  await page.click("#playBtn");                       // 暂停
+  await hideWindow(page);
+  await page.clock.runFor("01:00");
+  await showWindow(page);
+  await page.click("#resetBtn");                      // 第 180 秒点结束
+
+  await expect(page.locator("#resultTime")).toHaveText("2 分钟");
+  await page.click("#closeResult");
+  await page.clock.runFor("00:30");
+  await expect(page.locator("#phase")).toHaveText("Break");
+  await expect(page.locator("#time")).toHaveText("0:30");
+  expect(await heardSounds(page)).toEqual([["cash", 0], ["bell", 180]]);
+});
+
+test("专注快到点时打开迷雾:钟声不响,接着学下去,提示音照常", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 1, maxInterval: 1, focusMin: 5, bigRestMin: 1, eyeSec: 7 });
+  await page.click("#playBtn");
+  await page.clock.runFor("04:00");
+  await page.click("#fogBtn");                        // 第 4 分钟还有精力:打开迷雾
+  await expect(page.locator("#time")).toHaveText("∞");
+  await page.clock.runFor("04:00");
+  await expect(page.locator("#phase")).toHaveText("Focus");
+
+  expect(await heardSounds(page)).toEqual([
+    ["cash", 0],
+    ["cash", 60], ["cash", 67], ["cash", 127], ["cash", 134], ["cash", 194], ["cash", 201],
+    ["cash", 261], ["cash", 268], ["cash", 328], ["cash", 335], ["cash", 395], ["cash", 402],
+    ["cash", 462], ["cash", 469],
+  ]);
+});
+
+test("迷雾中途关掉:还没到专注时长就接着倒数;已经超过就当场结束", async ({ page }) => {
+  await recordSounds(page);
+  await openApp(page);
+  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 1 });
+  await page.click("#fogBtn");
+  await page.click("#playBtn");
+  await page.clock.runFor("02:00");
+  await page.click("#fogBtn");                        // 第 2 分钟关掉
+  await expect(page.locator("#time")).toHaveText("3:00");
+  await page.clock.runFor("03:01");
+  await expect(page.locator("#phase")).toHaveText("Break");
+  expect((await heardSounds(page)).filter(([k]) => k === "bell")).toEqual([["bell", 300]]);
+
+  await page.click("#fogBtn");                        // 休息中打开:下一轮起是迷雾
+  await page.clock.runFor("01:00");                   // 第 2 轮开始
+  await expect(page.locator("#time")).toHaveText("∞");
+  await stallInBackground(page, "06:00");
+  await page.click("#fogBtn");                        // 第 2 轮学了 6 分钟才关:超过 5 分钟,当场结束
+  await expect(page.locator("#resultTime")).toHaveText("6 分钟");
+  await expect(page.locator("#phase")).toHaveText("Break");
+});
+
+test("迷雾学到一半关掉 app 再打开:还是看不到时间,接着学,结束时把前面的也算上", async ({ page }) => {
+  await openApp(page);
+  await configure(page, { focusMin: 5 });
+  await page.click("#fogBtn");
+  await page.click("#playBtn");
+  await stallInBackground(page, "03:00");
+  await page.reload();                                // 关掉 app 再打开(进度还原成暂停)
+  await expect(page.locator("#phase")).toHaveText("Focus");
+  await expect(page.locator("#time")).toHaveText("∞");
+  await page.click("#playBtn");
+  await stallInBackground(page, "04:00");
+  await page.click("#resetBtn");                      // 结束
+
+  await expect(page.locator("#resultTime")).toHaveText("7 分钟");
 });

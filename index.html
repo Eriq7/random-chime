@@ -39,6 +39,15 @@
   }
   .gear:hover{ opacity:.85; color:var(--text); transform:rotate(35deg); }
   .gear svg{ width:22px; height:22px; }
+  /* 左上角两个模式开关:关着时跟齿轮一样淡,开着时亮起来(一眼看出现在静音 / 迷雾) */
+  .modes{ position:fixed; top:20px; left:20px; display:flex; gap:8px; z-index:5; }
+  .mode{ display:flex; align-items:center; gap:6px; height:34px; padding:0 12px 0 10px; border:none; border-radius:17px;
+    background:transparent; color:var(--muted); font:inherit; font-size:13px; letter-spacing:.04em; cursor:pointer;
+    opacity:.35; transition:opacity .25s ease, color .25s ease, background .25s ease; }
+  .mode:hover{ opacity:.85; color:var(--text); }
+  .mode svg{ width:18px; height:18px; }
+  .mode.on{ opacity:1; color:var(--accent); background:var(--surface-2); box-shadow:inset 0 0 0 1px var(--line); }
+  .mode .icon-on{ display:none; } .mode.on .icon-on{ display:block; } .mode.on .icon-off{ display:none; }
 
   .stage{ position:relative; z-index:1; display:flex; flex-direction:column; align-items:center; gap:30px; padding:24px; }
   .phase{
@@ -52,6 +61,11 @@
     filter:drop-shadow(0 0 8px var(--accent-soft)); transition:stroke .6s ease, stroke-dashoffset .3s linear; }
   .time{ position:relative; z-index:1; font-size:clamp(52px, 15vw, 78px); font-weight:300; letter-spacing:.02em;
     font-variant-numeric:tabular-nums; color:var(--text); font-feature-settings:"tnum" 1; }
+  /* 迷雾:不显示时间,圆环整圈淡淡的,计时中慢慢呼吸 */
+  .clock.fog .time{ color:var(--muted); }
+  .clock.fog .ring-fg{ opacity:.3; }
+  .clock.fog.running .ring-fg{ animation:fog-breathe 6s ease-in-out infinite; }
+  @keyframes fog-breathe{ 0%,100%{ opacity:.2; } 50%{ opacity:.55; } }
 
   .controls{ display:flex; align-items:center; gap:26px; }
   .btn{ border:none; cursor:pointer; display:flex; align-items:center; justify-content:center; border-radius:50%;
@@ -152,6 +166,10 @@
   .auth-links{ display:flex; justify-content:center; gap:18px; margin-top:12px; }
   .auth-links button{ background:none; border:none; font:inherit; font-size:13px; color:var(--muted); cursor:pointer; }
   .auth-links button:hover{ color:var(--accent); }
+  .overlay.result{ z-index:23; }
+  .panel.result-panel{ width:min(100%, 320px); text-align:center; }
+  .result-time{ font-size:38px; font-weight:300; color:var(--accent); margin:-4px 0 10px; font-variant-numeric:tabular-nums; }
+  .result-note{ font-size:13px; color:var(--muted); }
   :root{ --heat-0:#2e251b; --heat-1:#5c4222; --heat-2:#8c6228; --heat-3:#be8a38; --heat-4:#e6a94d; }
 </style>
 </head>
@@ -164,9 +182,21 @@
     </svg>
   </button>
 
+  <div class="modes">
+    <button class="mode" id="muteBtn" aria-pressed="false" title="静音:提示音一声都不出,计时照常">
+      <svg class="icon-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
+      <svg class="icon-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6M16 9l6 6"/></svg>
+      <span>静音</span>
+    </button>
+    <button class="mode" id="fogBtn" aria-pressed="false" title="迷雾:不倒计时、看不到学了多久,点结束才显示">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 13H17a6 6 0 1 0-11.4 2.7"/><path d="M3 18h18M6 21h12"/></svg>
+      <span>迷雾</span>
+    </button>
+  </div>
+
   <main class="stage">
     <div class="phase" id="phase">Focus</div>
-    <div class="clock">
+    <div class="clock" id="clock">
       <svg viewBox="0 0 240 240">
         <circle class="ring-track" cx="120" cy="120" r="110"/>
         <circle class="ring-fg" id="ringFg" cx="120" cy="120" r="110"/>
@@ -229,6 +259,15 @@
     </div>
   </div>
 
+  <div class="overlay result" id="resultOverlay">
+    <div class="panel result-panel" role="dialog" aria-label="这次学了多久">
+      <h2>这次学了</h2>
+      <div class="result-time" id="resultTime"></div>
+      <div class="result-note" id="resultNote"></div>
+      <div class="panel-actions"><button class="pbtn solid" id="closeResult">好</button></div>
+    </div>
+  </div>
+
   <div class="overlay auth" id="authOverlay">
     <div class="panel" role="dialog" aria-label="云同步">
       <h2 id="authTitle">登录</h2>
@@ -282,8 +321,11 @@ const DEFAULTS = {
   eyeSec: 7,                        // 秒 —— 闭眼→睁眼(一组内两次响铃的间隔)
   rounds: 0,                        // 0 = 无限
   volume: 0.8,
+  muted: false,                     // 首页「静音」:提示音一声都不出(试听除外),计时、保活照常
+  fog: false,                       // 首页「迷雾」:专注不倒计时、不显示时间,点「结束」才显示学了多久,然后进大休息
 };
 const STORE_KEY = "randomChime.settings.v3";
+const FOG_PLAN_MS = 2*3600000, FOG_REFILL_MS = 3600000;   // 迷雾:每组提示音先排 2 小时,剩不到 1 小时就往后续(见 planFocus)
 const SLEEP_PAUSE_MS = 120000;      // Mac 真睡着 ≥2分钟(合盖) → 自动暂停;只是切到后台被节流不算
 
 function loadCfg(){
@@ -326,7 +368,7 @@ function newId(){ return (window.crypto && crypto.randomUUID) ? crypto.randomUUI
 // st.loggedMs = 本轮专注已经记到第几毫秒(跟着进度存档走):把它之后走过的记成一条,再挪到当前位置
 function logFocus(at){
   if(st.phase !== "focus") return;
-  const done = Math.min(st.totalMs, st.totalMs - st.remainingMs);   // 后台被拖过头时 remainingMs 是负的,封顶到整轮
+  const done = focusElapsed();
   const min = Math.round((done - (st.loggedMs || 0)) / 6000) / 10;  // 旧存档没有 loggedMs = 本轮一点没记过
   if(min <= 0) return;                                 // 不到 3 秒先不记(四舍五入是 0,云端也不收 0 分钟),留给下一段
   st.loggedMs = done;
@@ -446,7 +488,7 @@ const ACCENTS = {
 
 /* ---------------- dom ---------------- */
 const $ = id => document.getElementById(id);
-const el = { phase:$("phase"), time:$("time"), ring:$("ringFg"), status:$("status"),
+const el = { phase:$("phase"), time:$("time"), ring:$("ringFg"), clock:$("clock"), status:$("status"),
   play:$("playBtn"), reset:$("resetBtn"), gear:$("gear"), overlay:$("overlay"), stats:$("statsOverlay") };
 const RING_C = 2 * Math.PI * 110;
 el.ring.style.strokeDasharray = RING_C;
@@ -584,8 +626,24 @@ function freshState(){
     totalMs: cfg.focusMin*60000, remainingMs: cfg.focusMin*60000,
     rings:[], lastTick:0, loggedMs:0,
   };
-  s.rings = planRings(s.totalMs, 0);
+  planFocus(s, 0);
   return s;
+}
+// 新一轮专注:按现在的「迷雾」开关定这一轮怎么走(st.fog 跟着进度存档走;旧存档没有 = 普通倒计时)
+// 迷雾:st.elapsedMs 正着走;每组提示音先排 FOG_PLAN_MS,剩不到 FOG_REFILL_MS 就往后续(st.ringsUntil = 已经排到第几毫秒)
+function planFocus(s, elapsed){
+  s.fog = !!cfg.fog; s.elapsedMs = elapsed;
+  s.rings = planRings(s.fog ? FOG_PLAN_MS : s.totalMs, 0); s.ringsUntil = s.fog ? FOG_PLAN_MS : s.totalMs;
+}
+function focusElapsed(){                               // 本轮专注已经走了多少毫秒
+  return st.fog ? (st.elapsedMs || 0) : Math.min(st.totalMs, st.totalMs - st.remainingMs);   // 后台被拖过头时 remainingMs 是负的,封顶到整轮
+}
+function extendFogRings(){                             // 迷雾:排好的提示音剩不到 1 小时就再往后排到 2 小时;返回新排的
+  if((st.ringsUntil || 0) - st.elapsedMs >= FOG_REFILL_MS) return [];
+  const n = st.rings.length, from = n ? st.rings[n-1] + cfg.eyeSec*1000 : 0;   // 接着上一组睁眼往后排,间隔照旧随机
+  const until = st.elapsedMs + FOG_PLAN_MS, added = planRings(until, from);
+  st.rings = st.rings.concat(added); st.ringsUntil = until;
+  return added;
 }
 function randIntervalMs(){
   const lo = Math.min(cfg.minInterval, cfg.maxInterval), hi = Math.max(cfg.minInterval, cfg.maxInterval);
@@ -602,6 +660,12 @@ function planRings(totalMs, fromElapsed){
 // 本阶段接下来要响的声音一次性排进音频时钟:后台主线程被拖住几分钟,也照样准时响
 function armPhase(){
   startKeepAlive();                                                  // 有声音排着就一直保持出声,窗口藏起来也不会被 Safari 冻结
+  if(cfg.muted) return;                                              // 静音:一声都不排;保活照开(中途关掉静音时那条输出没被冻坏)
+  if(st.phase === "focus" && st.fog){                                // 迷雾:没有结束钟声、也不知道几点休息,只排每组提示音
+    extendFogRings();
+    st.rings.forEach(t => { if(t >= st.elapsedMs) playPair((t - st.elapsedMs)/1000); });
+    return;
+  }
   if(st.phase === "break"){ if(st.remainingMs >= 0 && !isLastRound()) playBuf(cashBuf, st.remainingMs/1000); return; }   // 大休息结束:点钞
   if(st.phase !== "focus") return;
   const elapsed = st.totalMs - st.remainingMs;
@@ -619,9 +683,13 @@ function tick(){
   st.lastTick = now; lastMono = mono;
   if(slept >= SLEEP_PAUSE_MS){ pause(true); return; } // 合盖睡眠 → 自动暂停,不吞时间;后台被节流(两个钟一起走)照常计时
 
-  st.remainingMs -= delta;
+  if(st.phase === "focus" && st.fog){                 // 迷雾:正着走,不会自己结束;排好的提示音快用完了就往后续
+    st.elapsedMs += delta;
+    const added = extendFogRings();
+    if(!cfg.muted) added.forEach(t => { if(t >= st.elapsedMs) playPair((t - st.elapsedMs)/1000); });
+  }else st.remainingMs -= delta;
 
-  if(st.phase === "focus"){
+  if(st.phase === "focus" && !st.fog){
     if(st.remainingMs <= 0) enterBreak();             // 每组响铃已在本轮开始时排进音频时钟,这里只管走表
   }else if(st.phase === "break"){
     if(st.remainingMs <= 0) endBreak();
@@ -633,7 +701,8 @@ function tick(){
 /* ---------------- phase transitions ---------------- */
 // tick 晚到(后台被拖住)时多走的时间算进下一阶段,倒计时才跟已排好的声音对得上
 function enterBreak(){                                 // 结束钟声已在本轮开始时排进音频时钟(armPhase)
-  logFocus(Date.now() + st.remainingMs);              // 按真正走完的那一刻记日期(tick 晚到也不记错天)
+  logFocus(st.fog ? Date.now() : Date.now() + st.remainingMs);   // 按真正走完的那一刻记日期(tick 晚到也不记错天);迷雾 = 点结束那一刻
+  if(st.fog) st.remainingMs = 0;                       // 迷雾不倒计时,没有多走的时间带进休息
   if(cfg.bigRestMin <= 0){ endBreak(); return; }
   const over = Math.max(0, -st.remainingMs);
   st.phase = "break"; st.totalMs = cfg.bigRestMin*60000; st.remainingMs = st.totalMs - over;
@@ -647,13 +716,12 @@ function endBreak(){
   const over = Math.max(0, -st.remainingMs);
   st._round = (st._round||1) + 1;
   st.phase = "focus"; st.totalMs = cfg.focusMin*60000; st.remainingMs = st.totalMs - over; st.loggedMs = 0;
-  st.rings = planRings(st.totalMs, 0); applyAccent();
+  planFocus(st, over); applyAccent();
   armPhase(); saveSession();                           // 开头的点钞已在上一轮开始时排好;这里排新一轮的
 }
 
 /* ---------------- controls ---------------- */
-function start(){
-  const now = Date.now();
+function wakeForStart(){                               // 不计时 → 计时:在点击手势内把音频引擎唤醒(必须在 st.running = true 之前调)
   ensureLiveAudio();                                    // 可能被冻过 / 空闲≥2分钟:在点击手势内直接换新引擎 → 一定能出声(不信任 state)
   unlockAudio();                                        // 新 ctx / 短暂空闲的旧 ctx 在此 resume
   if(audioCtx && audioCtx.state !== "running"){         // 最终兜底:连新引擎都唤不醒 = 真·设备死 → 整页刷新(进度已存,再点一次即出声)
@@ -663,12 +731,57 @@ function start(){
       setTimeout(() => { if(audioCtx && audioCtx.state !== "running") hardReload(); }, 600);
     }, 600);
   }
+}
+function start(){
+  const now = Date.now();
+  wakeForStart();
   if(st.phase === "done") st = freshState();
   if(!st.begun){ st.begun = true; st._round = 1; }
-  playCash();                                          // 首次开始 & 每次恢复都点钞(证明引擎活着/已继续)
+  if(!cfg.muted) playCash();                           // 首次开始 & 每次恢复都点钞(证明引擎活着/已继续);静音不响
   st.running = true; autoPaused = false; st.lastTick = now; lastMono = performance.now();
   armPhase(); startTicker(); render(); saveSession();
 }
+// 迷雾点「结束」(暂停中也能点):响专注结束钟声、记学习记录、弹出这次学了多久,然后进大休息(Eric 2026-12-22 选的)
+function endFog(){
+  if(!(st.fog && st.phase === "focus" && st.begun)) return;
+  const studied = st.elapsedMs;
+  if(!st.running){                                     // 暂停中点的:跟点开始一样在手势内唤醒引擎,大休息接着倒数
+    wakeForStart();
+    st.running = true; autoPaused = false; st.lastTick = Date.now(); lastMono = performance.now(); startTicker();
+  }
+  disarmSounds();                                      // 取消还没响的提示音(计时中:不关输出)
+  if(!cfg.muted) playBell();
+  enterBreak();                                        // 记学习记录;大休息 0 分钟就直接进下一轮,最后一轮就 Done
+  if(st.phase === "break") armPhase();                 // 大休息结束的点钞 + 保活
+  showResult(studied);
+  render(); saveSession();
+}
+function showResult(ms){
+  $("resultTime").textContent = fmtMin(ms / 60000);
+  $("resultNote").textContent = st.phase === "break" ? "大休息 " + fmtMin(cfg.bigRestMin) + ",已经开始" : st.phase === "done" ? "全部轮次完成" : "下一轮已经开始";
+  $("resultOverlay").classList.add("open");
+}
+function closeResult(){ $("resultOverlay").classList.remove("open"); }
+function setMuted(on){
+  cfg.muted = on; saveCfg();
+  if(st.running){ disarmSounds(); armPhase(); }        // 计时中切换:按新开关重排还没响的(正在响的那声不打断)
+  renderModes();
+}
+// 迷雾开关:没开始 → 当场换;专注中途 → 这一轮直接转过去(快到点还想学就打开);休息 / Done 中 → 下一轮起生效
+function setFog(on){
+  cfg.fog = on; saveCfg();
+  if(st.phase === "focus" && !st.begun){ st = freshState(); }
+  else if(st.phase === "focus" && !!st.fog !== on){
+    const elapsed = focusElapsed();
+    if(!on && elapsed >= cfg.focusMin*60000){ endFog(); renderModes(); return; }   // 已经超过专注时长:当场结束(跟点「结束」一样)
+    if(st.running) disarmSounds();
+    st.fog = on; st.elapsedMs = elapsed; st.totalMs = cfg.focusMin*60000; st.remainingMs = st.totalMs - elapsed;
+    if(!on){ const eye = cfg.eyeSec*1000; st.rings = st.rings.filter(t => t + eye <= st.totalMs); st.ringsUntil = st.totalMs; }   // 超出专注时长的那几组别排进休息里
+    if(st.running) armPhase();
+  }
+  render(); renderModes(); saveSession();
+}
+function onSub(){ (st.fog && st.phase === "focus" && st.begun) ? endFog() : reset(); }   // 迷雾专注中:重置键 = 结束
 function pause(auto){ st.running = false; autoPaused = !!auto; stopTicker(); disarmSounds(); logFocus(Date.now()); render(); saveSession(); }
 function toggle(){ st.running ? pause(false) : start(); }
 function reset(){ st.running = false; autoPaused = false; stopTicker(); disarmSounds(); logFocus(Date.now()); st = freshState(); applyAccent(); render(); saveSession(); }
@@ -678,11 +791,19 @@ function stopTicker(){ if(ticker){ clearInterval(ticker); ticker = null; } }
 /* ---------------- render ---------------- */
 const TITLE = { focus:"Focus", break:"Break", done:"Done" };
 function fmt(ms){ const s = Math.max(0, Math.ceil(ms/1000)); return Math.floor(s/60) + ":" + String(s%60).padStart(2,"0"); }
+const SUB_ICONS = {
+  reset: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 3v4h4"/></svg>',
+  end:   '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+};
 function render(){
+  const fog = st.fog && st.phase === "focus";          // 迷雾专注中:不露时间
   el.phase.textContent = TITLE[st.phase] || "Focus";
-  el.time.textContent = fmt(st.remainingMs);
-  const total = st.totalMs || 1, frac = Math.max(0, Math.min(1, st.remainingMs/total));
+  el.time.textContent = fog ? "∞" : fmt(st.remainingMs);
+  const total = st.totalMs || 1, frac = fog ? 1 : Math.max(0, Math.min(1, st.remainingMs/total));
   el.ring.style.strokeDashoffset = RING_C * (1 - frac);
+  el.clock.classList.toggle("fog", fog); el.clock.classList.toggle("running", st.running);
+  const sub = fog && st.begun ? "end" : "reset";
+  if(el.reset.dataset.icon !== sub){ el.reset.dataset.icon = sub; el.reset.innerHTML = SUB_ICONS[sub]; el.reset.setAttribute("aria-label", sub === "end" ? "结束" : "重置"); }
 
   if(autoPaused){ el.status.className = "status hint"; el.status.textContent = "已自动暂停 · 点按继续"; }
   else{ el.status.className = "status"; el.status.textContent = ""; }
@@ -690,6 +811,9 @@ function render(){
   el.play.innerHTML = st.running
     ? '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>'
     : '<svg class="icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>';
+}
+function renderModes(){
+  for(const [id, on] of [["muteBtn", cfg.muted], ["fogBtn", cfg.fog]]){ $(id).classList.toggle("on", !!on); $(id).setAttribute("aria-pressed", String(!!on)); }
 }
 function applyAccent(){
   const a = ACCENTS[st.phase] || ACCENTS.focus;
@@ -830,7 +954,11 @@ function onSignedIn(user){ cloudUser = user; closeAuth(); renderCloudState(); re
 
 /* ---------------- events ---------------- */
 el.play.addEventListener("click", toggle);
-el.reset.addEventListener("click", reset);
+el.reset.addEventListener("click", onSub);
+$("muteBtn").addEventListener("click", e => { e.currentTarget.blur(); setMuted(!cfg.muted); });   // 点完就失焦:之后按空格(开始 / 暂停)不会又把开关切回去
+$("fogBtn").addEventListener("click", e => { e.currentTarget.blur(); setFog(!cfg.fog); });
+$("closeResult").addEventListener("click", closeResult);
+$("resultOverlay").addEventListener("click", e => { if(e.target === $("resultOverlay")) closeResult(); });
 el.gear.addEventListener("click", openSettings);
 el.overlay.addEventListener("click", e => { if(e.target === el.overlay) closeSettings(); });
 $("closeSettings").addEventListener("click", closeSettings);
@@ -864,6 +992,7 @@ window.addEventListener("pageshow", () => {                       // 覆盖 BFCa
 });
 window.addEventListener("pagehide", () => { saveSession(); });
 document.addEventListener("keydown", e => {
+  if($("resultOverlay").classList.contains("open")){ if(["Space","Enter","Escape"].includes(e.code)){ e.preventDefault(); closeResult(); } return; }
   if(el.overlay.classList.contains("open") || el.stats.classList.contains("open")) return;
   if(e.code === "Space"){ e.preventDefault(); toggle(); }
 });
@@ -877,6 +1006,7 @@ if(_saved){ st = _saved.st; autoPaused = !!_saved.autoPaused; st.running = false
 if(!Array.isArray(st.rings)) st.rings = planRings(st.totalMs, st.totalMs - st.remainingMs);   // 旧版存档没有 rings:从当前进度往后重新排
 applyAccent();
 render();
+renderModes();
 renderCloudState();
 requestSync();        // 已登录就把没传的传上去、把云端的拉下来
 </script>

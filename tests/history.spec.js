@@ -260,3 +260,34 @@ test("学习记录开着时,按空格不会误触开始计时", async ({ page })
   await page.clock.runFor("00:05");
   await expect(page.locator("#time")).toHaveText("40:00");   // 没开始计时
 });
+
+/* ---------------- 迷雾模式(不倒计时,点「结束」才显示学了多久):学了多久就记多久 ---------------- */
+test("迷雾学 1 小时 23 分点结束:弹出「这次学了 1 小时 23 分钟」,当天记 83 分钟", async ({ page }) => {
+  await openApp(page);
+  await page.click("#fogBtn");
+  await page.click("#playBtn");
+  await elapse(page, "01:23:00");
+  await page.click("#resetBtn");                      // 结束
+  await expect(page.locator("#resultTime")).toHaveText("1 小时 23 分钟");
+  await page.click("#closeResult");
+  await openStats(page);
+
+  await expect(cell(page, "2026-10-19")).toHaveAttribute("data-minutes", "83");
+});
+
+test("迷雾中途暂停再继续再结束:暂停的不算,前后加起来不多记不少记", async ({ page }) => {
+  await openApp(page);
+  await page.click("#fogBtn");
+  await page.click("#playBtn");
+  await elapse(page, "30:00");
+  await page.click("#playBtn");                       // 暂停(这 30 分钟先记上)
+  await elapse(page, "05:00");
+  await page.click("#playBtn");                       // 继续
+  await elapse(page, "20:00");
+  await page.click("#resetBtn");                      // 结束
+  await expect(page.locator("#resultTime")).toHaveText("50 分钟");
+  await page.click("#closeResult");
+  await openStats(page);
+
+  await expect(cell(page, "2026-10-19")).toHaveAttribute("data-minutes", "50");
+});

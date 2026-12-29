@@ -140,9 +140,7 @@ test("按设置的专注时长算:设成 25 分钟,走满 25 分钟记 25 分钟
 
 test("一天走满 2 次专注(共 80 分钟),色阶升到 2", async ({ page }) => {
   await openApp(page);
-  await page.locator("#restWheel").hover();           // 大休息在首页拨:10 → 1 分钟
-  await page.mouse.wheel(0, -9 * await page.locator("#restWheel [data-min='0']").evaluate(e => e.offsetHeight));
-  await expect(page.locator("#restWheel")).toHaveAttribute("aria-valuenow", "1");
+  await configure(page, { bigRestMin: 1 });
   await page.click("#playBtn");
   await elapse(page, "40:01");                        // 第 1 次走完,进休息
   await elapse(page, "01:00");                        // 休息 1 分钟结束,第 2 轮开始

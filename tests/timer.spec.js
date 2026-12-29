@@ -102,18 +102,8 @@ async function audioOutputOn(page){
   return page.evaluate(() => window.__contexts.some(c => c.state === "running"));
 }
 
-// 把首页的大休息滚轮拨到 n 分钟(鼠标停在滚轮上滚)
-async function setRest(page, n){
-  const wheel = page.locator("#restWheel"), row = await wheel.locator("[data-min='0']").evaluate(e => e.offsetHeight);
-  await wheel.hover();
-  await page.mouse.wheel(0, (n - Number(await wheel.getAttribute("aria-valuenow"))) * row);
-  await expect(wheel).toHaveAttribute("aria-valuenow", String(n));
-}
-
-// 跟用户一样改参数:大休息在首页拨滚轮,其余在设置面板(专注时长调短,让模拟跑得快)
-async function configure(page, { bigRestMin, ...values }){
-  if(bigRestMin !== undefined) await setRest(page, bigRestMin);
-  if(!Object.keys(values).length) return;
+// 跟用户一样从设置面板改参数(专注时长调短,让模拟跑得快)
+async function configure(page, values){
   await page.click("#gear");
   for(const [id, v] of Object.entries(values)) await page.fill("#" + id, String(v));
   await page.click("#saveSettings");
@@ -280,7 +270,7 @@ test("计时中把大休息改长,休息结束的点钞跟着新时长走", asyn
   await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 1 });
   await page.click("#playBtn");
   await page.clock.runFor("01:00");
-  await setRest(page, 2);                              // 计时中拨滚轮
+  await configure(page, { bigRestMin: 2 });            // 计时中改设置
   await page.clock.runFor("06:05");
 
   const cash = (await heardSounds(page)).filter(([kind]) => kind === "cash");
@@ -628,166 +618,181 @@ test("迷雾学到一半关掉 app 再打开:还是看不到时间,接着学,结
   await expect(page.locator("#resultTime")).toHaveText("7 分钟");
 });
 
-/* ---------------- 首页大休息滚轮 ---------------- */
-const restValue = page => page.locator("#restWheel").getAttribute("aria-valuenow");
-// 滚轮正中间那一行实际显示的数字(不看 aria,看屏幕上那个位置是谁)
-const restShown = page => page.evaluate(() => {
-  const r = document.querySelector("#restWheel").getBoundingClientRect();
-  return document.elementFromPoint(r.left + r.width/2, r.top + r.height/2).textContent;
+/* ---------------- 首页点圆环里的数字上下滑(照苹果计时器) ---------------- */
+// 圆环里「分」或「秒」那几个字的中心
+async function partCenter(page, unit){
+  return page.evaluate(unit => {
+    const t = document.querySelector("#time").firstChild, c = t.data.indexOf(":"), r = document.createRange();
+    r.setStart(t, unit === "min" ? 0 : c + 1); r.setEnd(t, unit === "min" ? c : t.length);
+    const b = r.getBoundingClientRect(); return { x: b.x + b.width/2, y: b.y + b.height/2 };
+  }, unit);
+}
+const clickPart = async (page, unit) => { const p = await partCenter(page, unit); await page.mouse.click(p.x, p.y); };
+const STEP = 36;                                      // 触控板滚这么多像素走一格
+const timeText = async page => (await page.locator("#time").textContent()).trim();
+// 点一下「分」或「秒」,滚 steps 格,等它停稳
+async function slide(page, unit, steps){
+  await clickPart(page, unit);
+  await page.mouse.wheel(0, steps * STEP);
+  await page.waitForTimeout(700);
+}
+// 滚筒正中间那一格画的是几(看屏幕上最不透明的那一个)
+const drumCenter = page => page.evaluate(() => [...document.querySelectorAll("#drum i")].sort((a, b) => b.style.opacity - a.style.opacity)[0].dataset.n);
+
+test("点「40」上下滑到 70:点开始就从 70:00 走;重开 app、重置之后还是 70:00", async ({ page }) => {
+  await openApp(page);
+  await slide(page, "min", 30);
+  expect(await timeText(page)).toBe("70:00");
+  expect(await drumCenter(page)).toBe("70");
+  await page.reload();
+  await expect(page.locator("#time")).toHaveText("70:00");
+
+  await page.click("#playBtn");
+  await page.clock.runFor("01:00");
+  await expect(page.locator("#phase")).toHaveText("Focus");
+  await expect(page.locator("#time")).toHaveText(/^(69:00|68:5\d)$/);
+  await page.click("#resetBtn");
+  await expect(page.locator("#time")).toHaveText("70:00");
 });
 
-test("首页拨滚轮改大休息:不进设置,进 Break 就是刚拨的分钟数;重开 app 还是它", async ({ page }) => {
+test("点「00」上下滑调秒:往下 30 秒;从 00 往上滑接回 59,分钟不变", async ({ page }) => {
   await openApp(page);
-  expect(await restShown(page)).toBe("10");           // 默认 10 分钟,一打开滚轮就停在这
+  await slide(page, "sec", 30);
+  expect(await timeText(page)).toBe("40:30");
+  await slide(page, "sec", -31);
+  expect(await timeText(page)).toBe("40:59");
+  await page.keyboard.press("Enter");
+  await page.click("#gear"); await page.click("#saveSettings");   // 在设置里点保存,滑出来的秒数不丢
+  await expect(page.locator("#time")).toHaveText("40:59");
+});
+
+test("不点就滚:什么都不变;点别处收起来,再滚也不变", async ({ page }) => {
+  await openApp(page);
+  const p = await partCenter(page, "min");
+  await page.mouse.move(p.x, p.y); await page.mouse.wheel(0, 5 * STEP); await page.waitForTimeout(400);
+  expect(await timeText(page)).toBe("40:00");
+  await slide(page, "min", 5);
+  await page.mouse.click(5, 300);
+  await page.mouse.move(p.x, p.y); await page.mouse.wheel(0, 5 * STEP); await page.waitForTimeout(400);
+  expect(await timeText(page)).toBe("45:00");
+});
+
+test("按住拖、点上下的数字、方向键、滚轮轻拨、触控板小步连着滚,都是一格一格停准", async ({ page }) => {
+  await openApp(page);
+  const p = await partCenter(page, "min");
+  await page.mouse.move(p.x, p.y); await page.mouse.down();       // 不用先点一下,按住就能拖
+  await page.mouse.move(p.x, p.y - 100, { steps: 10 });
+  await page.waitForTimeout(150); await page.mouse.up(); await page.waitForTimeout(700);
+  const dragged = parseInt(await timeText(page), 10);
+  expect(dragged).toBeGreaterThanOrEqual(41); expect(dragged).toBeLessThanOrEqual(42);
+
+  await page.mouse.click(p.x, p.y + 65); await page.waitForTimeout(500);   // 点下面那个数
+  expect(await timeText(page)).toBe(dragged + 1 + ":00");
+  await page.keyboard.press("ArrowUp"); await page.keyboard.press("ArrowUp");
+  expect(await timeText(page)).toBe(dragged - 1 + ":00");
+  await page.mouse.move(p.x, p.y);
+  await page.mouse.wheel(0, 4); await page.waitForTimeout(500);
+  expect(await timeText(page)).toBe(dragged + ":00");
+  for(let i = 0; i < 18; i++) await page.mouse.wheel(0, -8);       // 共 -144 像素 = 4 格
+  await page.waitForTimeout(700);
+  expect(await timeText(page)).toBe(dragged - 4 + ":00");
+});
+
+test("专注最长 180 分钟、能滑到 0;停在 0:00 收起来就当 1 分钟", async ({ page }) => {
+  await openApp(page);
+  await slide(page, "min", 500);
+  expect(await timeText(page)).toBe("180:00");
+  await page.mouse.wheel(0, -500 * STEP); await page.waitForTimeout(700);
+  expect(await timeText(page)).toBe("0:00");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#time")).toHaveText("1:00");
+});
+
+test("没开始时点「Focus」翻到 Break 调大休息:点开始还是先专注,走完进 Break 就是新时长;重开 app 还是它", async ({ page }) => {
+  await openApp(page);
   await configure(page, { focusMin: 5 });
-  await setRest(page, 25);
-  await expect.poll(() => restShown(page)).toBe("25");
+  await page.click("#phase");
+  await expect(page.locator("#phase")).toHaveText("Break");
+  await expect(page.locator("#time")).toHaveText("10:00");
+  await slide(page, "min", 15);
+  expect(await timeText(page)).toBe("25:00");
   await page.click("#playBtn");
+  await expect(page.locator("#phase")).toHaveText("Focus");
   await page.clock.runFor("05:01");
   await expect(page.locator("#phase")).toHaveText("Break");
   await expect(page.locator("#time")).toHaveText(/^2(5:00|4:5\d)$/);
 
+  await page.click("#resetBtn");
   await page.reload();
-  expect(await restShown(page)).toBe("25");
-  expect(await restValue(page)).toBe("25");
-});
-
-test("大休息只在首页调:设置里没有这一项,在设置里点保存也不会改掉它", async ({ page }) => {
-  await openApp(page);
-  await setRest(page, 18);
-  await page.click("#gear");
-  await expect(page.locator("#overlay .field", { hasText: "大休息" })).toHaveCount(0);
-  await page.click("#saveSettings");
-  await page.reload();
-  expect(await restShown(page)).toBe("18");
-});
-
-test("滚轮用鼠标按住拖、点旁边的数字、按上下键都能调", async ({ page }) => {
-  await openApp(page);
-  const box = await page.locator("#restWheel").boundingBox(), x = box.x + box.width/2, y = box.y + box.height/2;
-  const row = await page.locator("#restWheel [data-min='0']").evaluate(e => e.offsetHeight);
-
-  await page.mouse.click(x, y + row);                 // 点下面那个数
-  await expect.poll(() => restShown(page)).toBe("11");
-  await page.clock.runFor("00:01");
-
-  await page.mouse.move(x, y); await page.mouse.down();
-  await page.mouse.move(x, y - row*2, { steps: 8 });
-  await page.waitForTimeout(200);                     // 停住再松手:不带惯性
-  await page.mouse.move(x, y - row*3, { steps: 1 }); await page.waitForTimeout(200); await page.mouse.move(x, y - row*3);
-  await page.mouse.up();
-  await expect.poll(() => restShown(page)).toBe("14");
-  await page.clock.runFor("00:01");
-  expect(await restShown(page)).toBe("14");
-
-  await page.mouse.move(x, y);
-  await page.mouse.wheel(0, 4);                       // 鼠标滚轮轻轻拨一下(只有几像素)也走一格,不弹回去
-  await expect.poll(() => restShown(page)).toBe("15");
-  await page.waitForTimeout(400);
-  for(let i = 0; i < 17; i++){ await page.mouse.wheel(0, -8); }   // 触控板:一连串小步,共 4 格
-  await expect.poll(() => restShown(page)).toBe("11");
-  await page.waitForTimeout(400);
-  expect(await restShown(page)).toBe("11");
-  await setRest(page, 14);
-  await page.waitForTimeout(400);
-
-  await page.keyboard.press("ArrowUp");
-  await expect.poll(() => restShown(page)).toBe("13");
-  await page.keyboard.press("ArrowDown");
-  await expect.poll(() => restShown(page)).toBe("14");
-});
-
-test("专注暂停中拨滚轮:进度不丢,接着走", async ({ page }) => {
-  await openApp(page);
-  await page.click("#playBtn");
-  await page.clock.runFor("15:00");
-  await page.click("#playBtn");                       // 暂停在 25:00
-  const left = await page.locator("#time").textContent();
-  await setRest(page, 20);
-  await page.clock.runFor("00:02");
-  await expect(page.locator("#time")).toHaveText(left);
-});
-
-test("一组两响中间拨滚轮:睁眼那一声照样响,休息结束的点钞改到新时刻", async ({ page }) => {
-  await recordSounds(page);
-  await openApp(page);
-  await configure(page, { minInterval: 3, maxInterval: 3, focusMin: 5, bigRestMin: 1, eyeSec: 20 });
-  await page.click("#playBtn");
-  await page.clock.runFor("03:05");                   // 3:00 闭眼响过,3:20 该睁眼
-  await setRest(page, 2);
-  await page.clock.runFor("04:10");
-
-  const cash = (await heardSounds(page)).filter(([kind]) => kind === "cash");
-  expect(cash).toEqual([["cash", 0], ["cash", 180], ["cash", 200], ["cash", 420]]);
-});
-
-test("大休息中拨滚轮:正在走的这次休息跟着变长,点钞也跟着挪", async ({ page }) => {
-  await recordSounds(page);
-  await openApp(page);
-  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 2 });
-  await page.click("#playBtn");
-  await page.clock.runFor("06:00");                   // 休息了 1 分钟
-  await setRest(page, 4);
-  await page.clock.runFor("00:01");
-  await expect(page.locator("#time")).toHaveText(/^(3:00|2:5\d)$/);
-  await page.clock.runFor("03:02");
-
   await expect(page.locator("#phase")).toHaveText("Focus");
-  const cash = (await heardSounds(page)).filter(([kind]) => kind === "cash");
-  expect(cash).toEqual([["cash", 0], ["cash", 540]]);  // 5:00 + 4:00
+  await page.click("#phase");
+  await expect(page.locator("#time")).toHaveText("25:00");
+  await page.click("#phase");
+  await expect(page.locator("#time")).toHaveText("5:00");
 });
 
-test("大休息中拨到比已经休息的还短:停稳后当场结束休息,下一轮专注从头足额开始;只是拨过去又拨回来不算", async ({ page }) => {
+test("计时走着的时候点数字、点标题都没反应", async ({ page }) => {
+  await openApp(page);
+  await page.click("#playBtn");
+  await page.clock.runFor("01:00");
+  await slide(page, "min", 10);
+  await page.click("#phase");
+  await expect(page.locator("#phase")).toHaveText("Focus");
+  await expect(page.locator("#time")).toHaveText(/^3[89]:\d\d$/);
+});
+
+test("暂停中滑:只改这一次还剩多少,已经学的照样记;后面的提示音和钟声按新的来,默认时长不变", async ({ page }) => {
   await recordSounds(page);
   await openApp(page);
-  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 10 });
+  await configure(page, { minInterval: 1, maxInterval: 1, focusMin: 5, eyeSec: 10 });
   await page.click("#playBtn");
-  await page.clock.runFor("09:00");                   // 休息了 4 分钟
-  await setRest(page, 1);
-  await setRest(page, 10);                            // 路过 1 分钟,没停
-  await page.clock.runFor("00:02");
+  await page.clock.runFor("02:00");                   // 1:00 / 1:10 响过一组
+  await page.click("#playBtn");                       // 暂停,还剩约 3:00
+  await slide(page, "sec", 60 - Number((await timeText(page)).split(":")[1]) % 60);
+  const m = parseInt(await timeText(page), 10);
+  await page.keyboard.press("Enter");
+  await slide(page, "min", 6 - m);
+  expect(await timeText(page)).toBe("6:00");
+  const t0 = await audioNow(page);
+  await page.click("#playBtn");
+  await page.clock.runFor("06:02");
+
   await expect(page.locator("#phase")).toHaveText("Break");
-
-  await setRest(page, 2);
-  await page.clock.runFor("00:02");
-  await expect(page.locator("#phase")).toHaveText("Focus");
-  await expect(page.locator("#time")).toHaveText(/^(5:00|4:5\d)$/);
-  const cash = (await heardSounds(page)).filter(([kind]) => kind === "cash");
-  expect(cash.length).toBe(2);                        // 点开始 + 这次休息结束,只响一声
+  const later = (await heardSounds(page, t0)).filter(([, t]) => t >= 0);
+  expect(later.filter(([k]) => k === "bell").map(([, t]) => Math.abs(t - 360) <= 1)).toEqual([true]);
+  expect(later.filter(([k]) => k === "cash").length).toBe(1 + 2*5);     // 点开始 + 之后 5 组两响,一直排到新终点
+  await page.click("#resetBtn");
+  await expect(page.locator("#time")).toHaveText("5:00");
 });
 
-test("大休息里暂停、拨到比已经休息的还短,再点开始:只响一声点钞,直接进下一轮", async ({ page }) => {
+test("大休息里暂停、把剩下的滑成 0,再点开始:只响一声点钞,直接进下一轮", async ({ page }) => {
   await recordSounds(page);
   await openApp(page);
-  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 10 });
+  await configure(page, { minInterval: 10, maxInterval: 10, focusMin: 5, bigRestMin: 3 });
   await page.click("#playBtn");
-  await page.clock.runFor("09:00");                   // 休息了 4 分钟
-  await page.click("#playBtn");                       // 暂停
-  await setRest(page, 2);
-  await page.clock.runFor("00:02");
-  await expect(page.locator("#time")).toHaveText("0:00");
+  await page.clock.runFor("06:00");
+  await page.click("#playBtn");                       // 暂停,休息还剩约 2 分钟
+  await slide(page, "min", -10);
+  const s = Number((await timeText(page)).split(":")[1]);
+  await page.keyboard.press("Enter");
+  if(s) await slide(page, "sec", -s);
+  expect(await timeText(page)).toBe("0:00");
   await page.click("#playBtn");
   await page.clock.runFor("00:02");
-
   await expect(page.locator("#phase")).toHaveText("Focus");
   await expect(page.locator("#time")).toHaveText(/^(5:00|4:5\d)$/);
-  expect((await heardSounds(page)).filter(([kind]) => kind === "cash").length).toBe(2);   // 第一次点开始 + 这次点开始
+  expect((await heardSounds(page)).filter(([k]) => k === "cash").length).toBe(2);
 });
 
-for(const [w, h] of [[1440, 900], [900, 700], [700, 600], [390, 844], [390, 664]]){
-  test(`首页 ${w}×${h}:滚轮、开始键、圆环、阶段名都完整看得见,互不重叠`, async ({ page }) => {
-    await page.setViewportSize({ width: w, height: h });
-    await openApp(page);
-    const boxes = [];
-    for(const id of [".modes", "#phase", "#clock", "#playBtn", "#rest"]) boxes.push([id, await page.locator(id).boundingBox()]);
-    for(const [id, b] of boxes){
-      expect(b.x, id).toBeGreaterThanOrEqual(0); expect(b.y, id).toBeGreaterThanOrEqual(0);
-      expect(b.x + b.width, id).toBeLessThanOrEqual(w); expect(b.y + b.height, id).toBeLessThanOrEqual(h);
-    }
-    const hit = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
-    for(let i = 0; i < boxes.length; i++) for(let j = i + 1; j < boxes.length; j++)
-      expect(hit(boxes[i][1], boxes[j][1]), boxes[i][0] + " 压到 " + boxes[j][0]).toBe(false);
-    const t = await page.locator("#time").boundingBox(), c = boxes[2][1];
-    expect(t.width).toBeLessThan(c.width * 0.9);        // 时间没撑出圆环
-  });
-}
+test("上一版首页滚轮存下的大休息 0 分钟,打开新版改回 10 分钟;自己滑到 0 的保留", async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => localStorage.setItem("randomChime.settings.v3", JSON.stringify({ focusMin: 40, bigRestMin: 0 })));
+  await page.reload();
+  await page.click("#phase");
+  await expect(page.locator("#time")).toHaveText("10:00");
+  await slide(page, "min", -20);
+  await page.keyboard.press("Enter");
+  await page.reload();
+  await page.click("#phase");
+  await expect(page.locator("#time")).toHaveText("0:00");
+});

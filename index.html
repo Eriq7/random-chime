@@ -80,6 +80,26 @@
   .btn-sub:hover{ color:var(--text); background:var(--surface); }
   .btn-sub svg{ width:24px; height:24px; }
 
+  /* 首页大休息滚轮(照苹果计时器:上下滚,停在中间那条里的就是选中的)。行高跟脚本里的 REST_ROW 一致;scroll-snap 只管手指滑 */
+  .rest{ position:relative; width:230px; height:102px; font-size:14px; line-height:34px; color:var(--muted); }
+  .rest::before{ content:""; position:absolute; left:0; right:0; top:34px; height:34px; border-radius:10px; background:var(--surface-2); }
+  .rest:has(.wheel:focus-visible)::before{ box-shadow:inset 0 0 0 1px var(--accent-soft); }
+  .rest > span{ position:absolute; top:34px; pointer-events:none; }
+  .rest > span:first-child{ right:153px; } .rest > span:last-child{ left:153px; }
+  .wheel{ position:absolute; inset:0; padding:34px 0; overflow-y:scroll; overscroll-behavior:contain; scroll-snap-type:y mandatory;
+    scrollbar-width:none; cursor:grab; outline:none;
+    -webkit-mask-image:linear-gradient(#0003, #000 40%, #000 60%, #0003); mask-image:linear-gradient(#0003, #000 40%, #000 60%, #0003); }
+  .wheel::-webkit-scrollbar{ display:none; }
+  .wheel.free{ scroll-snap-type:none; } .wheel.free:active{ cursor:grabbing; }
+  .wheel i{ display:block; height:34px; line-height:34px; scroll-snap-align:center; text-align:center; font-style:normal; font-size:19px;
+    color:var(--muted); font-variant-numeric:tabular-nums; transition:color .15s ease, transform .15s ease; }
+  .wheel i.on{ color:var(--text); transform:scale(1.2); }
+  @media (max-height:760px){                           /* 窗口矮:缩圆环和间距,滚轮和按钮都留在屏幕里 */
+    .stage{ gap:20px; }
+    .clock{ width:min(74vw, 320px, max(120px, 100vh - 410px)); }
+    .time{ font-size:min(clamp(52px, 15vw, 78px), max(30px, (100vh - 410px) * .24)); }
+  }
+
   .status{ position:fixed; left:0; right:0; bottom:26px; pointer-events:none; font-size:13px; letter-spacing:.06em; color:var(--faint); text-align:center; transition:color .3s ease; }
   .status.hint{ color:var(--accent); opacity:.85; }
 
@@ -213,6 +233,11 @@
         </svg>
       </button>
     </div>
+    <div class="rest" id="rest">
+      <span>大休息</span>
+      <div class="wheel" id="restWheel" tabindex="0" role="spinbutton" aria-label="大休息(分钟)" aria-valuemin="0" aria-valuemax="120"></div>
+      <span>分钟</span>
+    </div>
     <div class="status" id="status"></div>
   </main>
 
@@ -231,10 +256,6 @@
       <div class="field">
         <label>专注时长</label>
         <div class="range-row"><input type="number" id="focusMin" min="1" max="180" step="1"><span class="unit">分</span></div>
-      </div>
-      <div class="field">
-        <label>大休息</label>
-        <div class="range-row"><input type="number" id="bigRestMin" min="0" max="120" step="1"><span class="unit">分</span></div>
       </div>
       <div class="field">
         <label>两响间隔<span class="unit">闭眼→睁眼</span></label>
@@ -317,7 +338,7 @@ const BELL_B64 = "AAAAHGZ0eXBNNEEgAAAAAE00QSBtcDQyaXNvbQAABdptb292AAAAbG12aGQAAA
 const DEFAULTS = {
   minInterval: 3, maxInterval: 5,   // 分 —— 两组响铃之间的随机间隔
   focusMin: 40,                     // 分 —— 专注时长(倒计时)
-  bigRestMin: 10,                   // 分 —— 大休息
+  bigRestMin: 10,                   // 分 —— 大休息(首页滚轮调,0~120)
   eyeSec: 7,                        // 秒 —— 闭眼→睁眼(一组内两次响铃的间隔)
   rounds: 0,                        // 0 = 无限
   volume: 0.8,
@@ -495,7 +516,7 @@ el.ring.style.strokeDasharray = RING_C;
 
 /* ---------------- audio (只在响的一瞬发声;计时中另有一路听不见的保活信号) ---------------- */
 let audioCtx=null, master=null, cashBuf=null, bellBuf=null;
-let armed = [];                               // 提前排进音频时钟、还没响的声音 {s, at};暂停/重置时取消
+let armed = [];                               // 提前排进音频时钟、还没响的声音 {s, at, end, tag};暂停/重置时取消
 let keepAlive = null;                         // 计时中一直输出的极小信号:Safari 会冻结「看不见又没在出声」的网页,冻结后排好的声音全哑
 let mayBeFrozen = false;                      // 不计时时窗口藏过 → 网页可能被冻过;下次点开始/试听换新引擎(保险,见 ensureLiveAudio)
 // 系统音频输出(WebKit 的 GPU 进程里那条 RemoteAudioDestination)开着的时候网页被冻结 ≥2 秒,那条输出就永久哑掉:
@@ -570,7 +591,7 @@ function checkRisk(){                          // 在每个可能改变「输出
   riskSince = risky ? (riskSince || now) : 0;
 }
 function unlockAudio(){ initAudio(); if(audioCtx.state !== "running"){ wakeAudio().catch(()=>{}); } }
-function playBuf(buf, delaySec){
+function playBuf(buf, delaySec, tag){
   if(!audioCtx || !buf) return;
   const doPlay = () => {
     if(!audioCtx || audioCtx.state !== "running" || !buf) return;
@@ -580,7 +601,7 @@ function playBuf(buf, delaySec){
     const at = audioCtx.currentTime + (delaySec > 0 ? delaySec : 0);
     s.start(at);                                                     // 由音频线程精确排期,不靠主线程 tick
     const end = at + (buf.duration || 0);
-    if(delaySec > 0) armed.push({ s, at, end });
+    if(delaySec > 0) armed.push({ s, at, end, tag });
     else soundEndsAt = Math.max(soundEndsAt, end);
     audioTouchedAt = Date.now();                                     // 真正发过声 → 刷新「引擎活着」时刻
     if(!st.running) quietAudio();                                    // 试听:响完就关输出
@@ -666,13 +687,18 @@ function armPhase(){
     st.rings.forEach(t => { if(t >= st.elapsedMs) playPair((t - st.elapsedMs)/1000); });
     return;
   }
-  if(st.phase === "break"){ if(st.remainingMs >= 0 && !isLastRound()) playBuf(cashBuf, st.remainingMs/1000); return; }   // 大休息结束:点钞
+  if(st.phase === "break"){ armRestEnd(); return; }
   if(st.phase !== "focus") return;
   const elapsed = st.totalMs - st.remainingMs;
-  const left = st.remainingMs/1000, restEnd = left + Math.max(0, cfg.bigRestMin)*60;   // 已过去的时刻不补(被拖住很久时不一下子补响一串)
+  const left = st.remainingMs/1000;                                  // 已过去的时刻不补(被拖住很久时不一下子补响一串)
   st.rings.forEach(t => { if(t >= elapsed) playPair((t - elapsed)/1000); });
   if(left >= 0) playBuf(bellBuf, left);                              // 专注结束:钟声
-  if(restEnd >= 0 && !isLastRound()) playBuf(cashBuf, restEnd);      // 大休息结束 → 下一轮开始:点钞
+  armRestEnd();
+}
+function armRestEnd(){                                               // 大休息结束 → 下一轮开始:点钞(迷雾专注中不知道几点休息,不排)
+  if(cfg.muted || isLastRound() || (st.phase === "focus" && st.fog)) return;
+  const restEnd = st.remainingMs/1000 + (st.phase === "focus" ? cfg.bigRestMin*60 : 0);
+  if(restEnd > 0) playBuf(cashBuf, restEnd, "restEnd");
 }
 
 /* ---------------- timing loop ---------------- */
@@ -823,10 +849,10 @@ function applyAccent(){
 
 /* ---------------- settings ui ---------------- */
 const sEl = { minInterval:$("minInterval"), maxInterval:$("maxInterval"), focusMin:$("focusMin"),
-  bigRestMin:$("bigRestMin"), eyeSec:$("eyeSec"), rounds:$("rounds"), volume:$("volume") };
+  eyeSec:$("eyeSec"), rounds:$("rounds"), volume:$("volume") };
 function fillSettings(){
   sEl.minInterval.value=cfg.minInterval; sEl.maxInterval.value=cfg.maxInterval;
-  sEl.focusMin.value=cfg.focusMin; sEl.bigRestMin.value=cfg.bigRestMin;
+  sEl.focusMin.value=cfg.focusMin;
   sEl.eyeSec.value=cfg.eyeSec; sEl.rounds.value=cfg.rounds; sEl.volume.value=cfg.volume;
 }
 function openSettings(){ fillSettings(); el.overlay.classList.add("open"); }
@@ -837,7 +863,6 @@ function readSettings(){
   if(hi<lo){ const t=lo; lo=hi; hi=t; }
   cfg.minInterval=lo; cfg.maxInterval=hi;
   cfg.focusMin=num(sEl.focusMin.value,40,1,180);
-  cfg.bigRestMin=num(sEl.bigRestMin.value,10,0,120);
   cfg.eyeSec=num(sEl.eyeSec.value,7,1,120);
   cfg.rounds=Math.round(num(sEl.rounds.value,0,0,99));
   cfg.volume=num(sEl.volume.value,0.8,0,1);
@@ -847,6 +872,89 @@ function readSettings(){
   else { disarmSounds(); armPhase(); }                 // 计时中改设置:按新设置重排还没响的声音
   render();
 }
+
+/* ---------------- 首页大休息滚轮 ---------------- */
+// 滚到哪就当场记到哪(马上点开始、关掉 app 都算数);停稳 REST_SETTLE_MS 才动正在走的这一轮 —— 拨的时候路过的数字不算
+const REST_MAX = 120, REST_ROW = 34, REST_SETTLE_MS = 600;
+const wheel = $("restWheel");
+let restTimer = null, restDirty = false, restHeld = false, restDrag = null;
+function restTo(n, behavior){ wheel.scrollTo({ top: Math.min(REST_MAX, Math.max(0, n)) * REST_ROW, behavior }); }
+function showRest(){
+  const now = wheel.querySelector(".on"); if(now) now.classList.remove("on");
+  wheel.children[cfg.bigRestMin].classList.add("on"); wheel.setAttribute("aria-valuenow", cfg.bigRestMin);
+}
+function initRest(){
+  cfg.bigRestMin = Math.min(REST_MAX, Math.max(0, Math.round(Number(cfg.bigRestMin)) || 0));   // 以前设置里能填小数
+  wheel.innerHTML = Array.from({ length: REST_MAX + 1 }, (_, n) => '<i data-min="' + n + '">' + n + '</i>').join("");
+  showRest(); restTo(cfg.bigRestMin, "instant");
+}
+function restSettleSoon(){ clearTimeout(restTimer); restTimer = setTimeout(restSettled, REST_SETTLE_MS); }
+function restSettled(){
+  if(restHeld){ restSettleSoon(); return; }            // 手还按着,没拨完
+  wheel.classList.remove("free");
+  if(restDirty){ restDirty = false; applyRest(); }
+}
+function applyRest(){
+  if(st.phase === "break"){                            // 休息中拨:改的就是这一次;比已经休息的还短 = 当场结束(不倒扣下一轮专注)
+    const gone = st.totalMs - st.remainingMs;
+    st.totalMs = cfg.bigRestMin*60000; st.remainingMs = Math.max(0, st.totalMs - gone);
+  }
+  if(st.running){                                      // 只重排休息结束那声点钞;别的声音、保活都不碰(一组两响中间拨也不会丢掉睁眼那声)
+    const now = audioCtx ? audioCtx.currentTime : 0;
+    armed = armed.filter(a => { if(a.tag !== "restEnd" || a.at <= now) return true; try{ a.s.stop(); }catch(e){} return false; });
+    if(st.phase === "break" && st.remainingMs <= 0){ if(!cfg.muted && !isLastRound()) playCash(); }   // 当场结束:现在就响
+    else armRestEnd();
+  }
+  render(); saveSession();
+}
+wheel.addEventListener("scroll", () => {
+  const n = Math.min(REST_MAX, Math.max(0, Math.round(wheel.scrollTop / REST_ROW)));
+  if(n !== cfg.bigRestMin){ cfg.bigRestMin = n; restDirty = true; saveCfg(); showRest(); }
+  restSettleSoon();
+});
+for(const t of ["touchstart", "touchend", "touchcancel"]) wheel.addEventListener(t, () => { restHeld = t === "touchstart"; restSettleSoon(); }, { passive: true });
+// 手指滑走原生滚动 + 吸附;触控板 / 鼠标滚轮、按住拖、点上下的数字、方向键自己接
+// 触控板 / 滚轮不用原生吸附:Safari 每来一次滚轮事件至少吸到下一格,滚一格会跳两格。这里自己累加距离(惯性那段系统也会一直发事件),停手 120 毫秒后落到最近一格
+let roll = null, rollTimer = null;                     // 正在滚的这一下 { from: 从几分钟开始, pos: 滚到第几像素 }
+wheel.addEventListener("wheel", e => {
+  if(e.ctrlKey || !e.deltaY) return;                   // 双指缩放、左右滑不管
+  e.preventDefault(); wheel.classList.add("free");
+  if(!roll) roll = { from: cfg.bigRestMin, pos: wheel.scrollTop };
+  roll.pos = Math.min(REST_MAX * REST_ROW, Math.max(0, roll.pos + (e.deltaMode ? e.deltaY * REST_ROW : e.deltaY)));
+  wheel.scrollTop = roll.pos;
+  clearTimeout(rollTimer); rollTimer = setTimeout(rollLand, 120);
+}, { passive: false });
+function rollLand(){
+  const { from, pos } = roll; roll = null;
+  let n = Math.round(pos / REST_ROW); const moved = pos - from * REST_ROW;
+  if(n === from && Math.abs(moved) >= 3) n += Math.sign(moved);   // 鼠标滚轮拨一下只有几像素,也要走一格
+  restTo(n, "smooth"); restSettleSoon();
+}
+wheel.addEventListener("pointerdown", e => {
+  if(e.pointerType !== "mouse" || e.button) return;
+  restHeld = true; restDrag = { y: e.clientY, top: wheel.scrollTop, moved: false, lastY: e.clientY, lastT: e.timeStamp, v: 0 };
+  wheel.setPointerCapture(e.pointerId);
+});
+wheel.addEventListener("pointermove", e => {
+  const d = restDrag; if(!d) return;
+  if(!d.moved && Math.abs(e.clientY - d.y) < 4) return;
+  d.moved = true; wheel.classList.add("free");         // 拖的时候先不吸附,跟手
+  if(e.timeStamp > d.lastT) d.v = (d.lastY - e.clientY) / (e.timeStamp - d.lastT);
+  d.lastY = e.clientY; d.lastT = e.timeStamp;
+  wheel.scrollTop = d.top + d.y - e.clientY;
+});
+wheel.addEventListener("pointerup", e => {
+  const d = restDrag; if(!d) return;
+  restDrag = null; restHeld = false; restSettleSoon();
+  const box = wheel.getBoundingClientRect(), at = wheel.scrollTop / REST_ROW;
+  if(d.moved) restTo(Math.round(at + (e.timeStamp - d.lastT < 60 ? d.v * 200 / REST_ROW : 0)), "smooth");   // 松手时还在动就顺着多滑一段
+  else restTo(Math.round(at) + Math.round((e.clientY - box.top - box.height/2) / REST_ROW), "smooth");
+});
+wheel.addEventListener("keydown", e => {                // 自己接:Safari 原生按一下滚 40px,会一次跳两格
+  const step = { ArrowUp: -1, ArrowDown: 1 }[e.code]; if(!step) return;
+  e.preventDefault(); restTo(cfg.bigRestMin + step, "instant");
+});
+wheel.addEventListener("pointercancel", () => { restDrag = null; restHeld = false; restSettleSoon(); });
 
 /* ---------------- study heatmap ui ---------------- */
 const WEEKS = 53, CELL_PITCH = 14, CELL_GAP = 3;      // 过去一整年 53 列(最后一列含今天);格子 11px + 间隔 3px
@@ -1005,6 +1113,7 @@ const _saved = loadSession();
 if(_saved){ st = _saved.st; autoPaused = !!_saved.autoPaused; st.running = false; logFocus(_saved.savedAt); }  // 还原上次进度为「暂停」态(刷新后不丢 26/40);计时中直接关掉 app 的那段补记上
 if(!Array.isArray(st.rings)) st.rings = planRings(st.totalMs, st.totalMs - st.remainingMs);   // 旧版存档没有 rings:从当前进度往后重新排
 applyAccent();
+initRest();
 render();
 renderModes();
 renderCloudState();
